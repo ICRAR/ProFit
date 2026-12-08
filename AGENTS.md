@@ -51,6 +51,43 @@ explicitly (see "Verifying numerical changes" below) rather than assuming.
 replacing files wholesale — check `src/libprofit/VERSION` and the git log
 messages that mention `libprofit` versions.
 
+### OpenMP detection and linking (`configure`)
+
+`configure` runs two separate probes, and they answer different questions:
+
+1. `get_omp_cflag` asks only "can the compiler *compile* OpenMP code with this
+   flag". The probe it uses must therefore reference real OpenMP runtime
+   symbols — a `main()` that merely includes `<omp.h>` compiles to nothing and
+   proves nothing.
+2. `get_omp_libflags` asks "what does the *link* step need so the result
+   loads". This one links a **plain executable**, not a shared object, because
+   R links shared objects with `-undefined dynamic_lookup`, which defers every
+   unresolved OpenMP symbol to load time and so succeeds regardless of what
+   runtime it was given.
+
+Why both exist — the bug this replaced (fixed in 2.8.3): with
+`-Xclang -fopenmp`, Apple's clang driver does not add `-lomp` itself, so
+`ProFit.so` recorded *no* OpenMP dependency and depended on whichever libomp
+happened to be loaded. R 4.5 ships its own libomp, and it predates
+`__kmpc_dispatch_deinit` — a symbol clang emits for `#pragma omp for` inside a
+parallel region, which is exactly what `omp_2d_for` uses. The build compiled,
+the shared object linked, and `library(ProFit)` then died with
+`symbol not found in flat namespace '___kmpc_dispatch_deinit'`.
+
+Two traps to preserve if you touch this:
+
+- `try_omp` passes `-L"${R_HOME}/lib${R_ARCH}"` deliberately. R puts its own
+  library directory ahead of anything in `LDFLAGS` at link time, so `-lomp`
+  resolves to *R's* libomp, not the one whose `omp.h` the compiler just used.
+  A probe that does not model that search order can pass while the real build
+  still fails to load.
+- `at_sed_replacement` uses `|` as its sed delimiter, not `/`, because
+  `profit_LIBS` can now legitimately contain an absolute path such as
+  `/usr/local/lib/libomp.dylib`.
+
+`PROFIT_NO_OPENMP=1` in the environment skips the whole thing and builds
+serially; it remains the escape hatch when no adequate runtime can be found.
+
 ## The performance model (read this before optimising anything)
 
 Rough shares of wall time for a typical fit (`profitLikeModel`, converged

@@ -32,6 +32,7 @@ detect_system() {
 	# would go undetected even though the compiler supports it.
 	CPPFLAGS=`get_r_config CPPFLAGS`
 	SHLIB_OPENMP_CXXFLAGS=`get_r_config SHLIB_OPENMP_CXXFLAGS`
+	R_ARCH=`get_r_config R_ARCH`
 }
 
 has_cl_headers() {
@@ -158,36 +159,121 @@ CLHEADER
 CLHEADER
 }
 
-get_omp_cflag() {
+write_omp_probe() {
 
+	# This probe deliberately *uses* OpenMP constructs (a parallel region and a
+	# dynamic-scheduled `for`) rather than just including <omp.h>. The OpenMP
+	# runtime entry points live in the runtime library, not in the compiler, so
+	# only a probe that references them can tell us whether the link step
+	# actually produced something that will load. A `main()` returning 0
+	# references no runtime symbols at all, and so links successfully against
+	# nothing — which is exactly how this package used to ship OpenMP builds
+	# that could not be loaded (see get_omp_libflags).
+	#
+	# The counters are `unsigned int`, matching omp_2d_for. The compiler emits a
+	# different set of runtime entry points per trip-count type, so an `int`
+	# probe resolves __kmpc_dispatch_init_4/next_4 while the package actually
+	# needs the `u` variants. Every runtime we have seen carries both, so this
+	# changes nothing today, but the probe should reference what the package
+	# really uses rather than a neighbouring symbol family.
 	cat > $tmpdir/openmp.c <<OMP
 #include <omp.h>
-int main() {
+int main(void) {
 #ifdef _OPENMP
-	return 0;
+	volatile double total = 0.0;
+	unsigned int i, j;
+	#if _OPENMP >= 200805
+	#pragma omp parallel for collapse(2) schedule(dynamic, 1) num_threads(2)
+	for (i = 0; i < 32u; i++) {
+		for (j = 0; j < 32u; j++) {
+			total += i + j;
+		}
+	}
+	#else
+	#pragma omp parallel for schedule(dynamic, 1) num_threads(2)
+	for (i = 0; i < 1024u; i++) {
+		total += i;
+	}
+	#endif
+	return total >= 0.0 ? 0 : 1;
 #else
 	breaks_on_purpose
 #endif
 }
 OMP
+}
 
+# Compile and link the probe with the given flags, returning success/failure.
+# The link is a plain executable link rather than a shared-object one on
+# purpose: R links shared objects with "-undefined dynamic_lookup", which
+# defers every unresolved OpenMP symbol to load time, so a shared-object link
+# would succeed no matter which runtime (if any) it was given.
+try_omp() {
 	# We pass along the flags R is already using (CPPFLAGS, and the OpenMP flags
 	# R itself would use when building a shared library). This is what makes
 	# OpenMP detectable on platforms like macOS, where clang rejects "-fopenmp"
 	# but accepts "-Xclang -fopenmp" (which is how R passes it through).
-	omp_test_flags="$CFLAGS $CPPFLAGS $SHLIB_OPENMP_CXXFLAGS"
+	$CC $CFLAGS $CPPFLAGS $SHLIB_OPENMP_CXXFLAGS $1 -c $tmpdir/openmp.c -o $tmpdir/openmp.o 2> /dev/null || return 1
+	$CC $LDFLAGS $SHLIB_OPENMP_CXXFLAGS $1 $tmpdir/openmp.o -o $tmpdir/openmp -L"${R_HOME}/lib${R_ARCH}" $2 2> /dev/null || return 1
+	return 0
+}
 
+get_omp_cflag() {
 	for flag in "" "-fopenmp" "-Xclang -fopenmp" "-fopenmp=libomp" "-openmp" "-xopenmp" "-mp"; do
-		$CC $omp_test_flags $flag -c $tmpdir/openmp.c -o $tmpdir/openmp.o 2> /dev/null
+		$CC $CFLAGS $CPPFLAGS $SHLIB_OPENMP_CXXFLAGS $flag -c $tmpdir/openmp.c -o $tmpdir/openmp.o 2> /dev/null
 		if [ $? -eq 0 ]; then
-			$CC $LDFLAGS $SHLIB_OPENMP_CXXFLAGS $flag $tmpdir/openmp.o -o $tmpdir/openmp 2> /dev/null
-			if [ $? -eq 0 ]; then
-				echo $flag
-				return
-			else
-				echo "CANNOT_LINK"
-				return
-			fi
+			echo $flag
+			return
+		fi
+	done
+	echo "NOT_FOUND"
+}
+
+# Work out what, beyond the compile flag, the link step needs in order to pin
+# down an OpenMP runtime that actually provides the symbols this compiler
+# emits. Returns the extra linker arguments to put in PKG_LIBS, possibly empty.
+#
+# This cannot be left to the compiler. With "-Xclang -fopenmp" the clang driver
+# does not add "-lomp" itself (the flag goes to cc1, which the driver ignores
+# when linking), so on macOS the shared object ended up recording no OpenMP
+# dependency at all and simply hoped that whichever libomp happened to be
+# loaded in the R process exported what it needed. When it wasn't — R 4.5's own
+# bundled libomp predates __kmpc_dispatch_deinit, which clang emits for
+# `#pragma omp for` inside a parallel region — loading the package failed with
+# "symbol not found in flat namespace '___kmpc_dispatch_deinit'".
+#
+# Note the "-L${R_HOME}/lib${R_ARCH}" in try_omp: R inserts its own library
+# directory ahead of anything we add when linking, so "-lomp" will usually
+# resolve to R's copy, not the one sitting next to the omp.h the compiler just
+# used. The probe has to see the same search order the real link will, or it
+# can pass while the package still fails to load.
+get_omp_libflags() {
+	# Ask the compiler driver where its own OpenMP runtime lives, when it is
+	# willing to say. Some drivers (Homebrew's clang, for one) answer with a
+	# bare filename rather than a path, so only trust answers that look like
+	# one. This keeps the fix working for non-default install prefixes.
+	omp_discovered=`$CC $CPPFLAGS -print-file-name=libomp.dylib 2> /dev/null`
+	case "$omp_discovered" in
+		/*libomp*) ;;
+		*) omp_discovered="" ;;
+	esac
+
+	# R's own bundled runtime comes first: it is the copy R itself will have
+	# loaded, so depending on it explicitly cannot introduce a second OpenMP
+	# runtime into the process. The absolute path is tried before "-lomp"
+	# because "-lomp" resolves through R's -L search path anyway — it just
+	# fails silently (at load time) when that copy is too old, whereas an
+	# absolute path either works or is skipped.
+	for libflag in "" \
+		"${R_HOME}/lib${R_ARCH}/libomp.dylib" \
+		"-lomp" \
+		$omp_discovered \
+		/usr/local/lib/libomp.dylib \
+		/opt/homebrew/lib/libomp.dylib \
+		/opt/local/lib/libomp.dylib; do
+		if try_omp "$1" "$libflag"; then
+			echo $libflag
+			return
 		fi
 	done
 	echo "NOT_FOUND"
@@ -265,7 +351,11 @@ cmakedefine_sed_replacement() {
 at_sed_replacement() {
 	name=$1
 	eval value=\$$1
-	echo "s/@$name@/$value/"
+	# '|' rather than '/' as the delimiter: values here can be absolute paths
+	# (e.g. an explicit /usr/local/lib/libomp.dylib in profit_LIBS), and a
+	# '/' delimiter makes sed choke on them with "bad flag in substitute
+	# command".
+	echo "s|@$name@|$value|"
 }
 
 #
@@ -399,25 +489,11 @@ omp_libflags=""
 if [ -n "${PROFIT_NO_OPENMP}" ]; then
 	echo "- Skipping OpenMP detection"
 else
+	write_omp_probe
 	omp_flag=`get_omp_cflag`
 	if [ "$omp_flag" = "NOT_FOUND" ]; then
 		echo "- Compiling without OpenMP support"
-	elif [ "$omp_flag" = "CANNOT_LINK" ]; then
-		echo ""
-		echo "################################################################################"
-		echo " Using the OpenMP compilation flag '$omp_flag' your compiler is able to *compile*"
-		echo " code using OpenMP, but it still fails to *link* (i.e., produce a library or an"
-		echo " executable)."
-		echo " This possibly indicates either a faulty installation of your compiler, of your"
-		echo " OpenMP library, or a missing dependency for the OpenMP library."
-		echo ""
-		echo " Since we cannot use '$omp_flag' to provide a working compilation process, we will"
-		echo " compile ProFit without OpenMP support"
-		echo "################################################################################"
-		echo ""
 	else
-		echo "- Compiling with OpenMP support"
-		PROFIT_OPENMP=yes
 		# It is possible for the test to pass without needing any flag of our
 		# own, because R's flags already bring OpenMP in (see detect_system).
 		# In that case we must use those R flags, as otherwise the build would
@@ -427,9 +503,33 @@ else
 		else
 			omp_cflags="$SHLIB_OPENMP_CXXFLAGS"
 		fi
-		omp_libflags="$omp_cflags"
-	fi
 
+		# Now find out what the link step needs to resolve the runtime
+		# symbols this compiler emitted. Compile-only success is not enough:
+		# if we cannot link and load, we are better off without OpenMP than
+		# with a package that errors on library().
+		omp_lib=`get_omp_libflags "$omp_cflags"`
+		if [ "$omp_lib" = "NOT_FOUND" ]; then
+			echo ""
+			echo "################################################################################"
+			echo " OpenMP code built with '$omp_cflags', but the linker could not find an OpenMP"
+			echo " runtime library that provides the symbols this compiler generates."
+			echo " This possibly indicates either a faulty installation of your compiler, of your"
+			echo " OpenMP library, or a missing dependency for the OpenMP library."
+			echo ""
+			echo " Since we cannot use '$omp_cflags' to provide a working compilation process, we will"
+			echo " compile ProFit without OpenMP support"
+			echo "################################################################################"
+			echo ""
+			omp_cflags=""
+		else
+			echo "- Compiling with OpenMP support"
+			PROFIT_OPENMP=yes
+			# The compile flag goes on the link line too: on GCC that is what
+			# pulls in libgomp, and it is harmless elsewhere.
+			omp_libflags=`echo $omp_cflags $omp_lib`
+		fi
+	fi
 fi
 
 #
