@@ -34,7 +34,38 @@ library(devtools)
 install_github("ICRAR/ProFit")
 ```
 
+Note that the R package `fftw` (listed above) is unrelated to the optional native **FFTW** support described below: it is only used by the pure-R `FFTWconv` method of `profitConvolvePSF()` and `profitBenchmarkConv()`. Installing it does not enable FFTW convolution inside ProFit.
+
 Linux users might also need to install some non-standard graphics libraries (depending on your install). If you do not have them already, you should look to install **Cairo**, **jpeg** and **tiff** libraries (these are apparently technically not entirely free, hence not coming by default on some strictly open source Linux variants). For **Cairo** you might need to install the development version, so check this if you are having issues.
+
+#### Optional: native FFTW support
+
+The FFT convolver is usually the fastest way to convolve with a PSF, and `profitSetupData()` selects it automatically once the PSF is at least 15x15 pixels in area (typically 1.5-20x faster than brute force). It is compiled in only if the FFTW library is found at install time; ProFit works without it, but falls back to brute-force convolution.
+
+Install the FFTW development files before installing ProFit:
+
+| Platform | Command |
+|----------|---------|
+| Debian / Ubuntu | `sudo apt-get install libfftw3-dev` |
+| Fedora / RHEL | `sudo dnf install fftw-devel` (plus the OpenMP subpackage for threaded FFT) |
+| macOS (Homebrew) | `brew install fftw` |
+| Windows | Not available; Windows builds are always without FFTW |
+
+FFTW is detected by compiling and linking against `<fftw3.h>` and `-lfftw3`, using only the compiler's default search path, so the library must be installed in a standard location (or its prefix put on the search path via `CPPFLAGS` and `LDFLAGS` in `~/.R/Makevars`). This matters on Apple Silicon, where Homebrew installs to `/opt/homebrew` rather than `/usr/local`:
+
+```
+CPPFLAGS += -I/opt/homebrew/include
+LDFLAGS += -L/opt/homebrew/lib
+```
+
+Threaded FFTW is enabled as an extra when the FFTW OpenMP library (`libfftw3_omp`) is also found **and** ProFit itself is built with OpenMP support. Setting `PROFIT_NO_FFTW=1` in the environment skips FFTW detection entirely.
+
+Once installed, check the available convolvers with:
+
+```R
+profitHasFFTW()
+profitAvailableConvolvers()
+```
 
 Assuming this has all installed successfully, you should now be able to load **ProFit** within R with the usual:
 
